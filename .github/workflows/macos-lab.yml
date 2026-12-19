@@ -173,6 +173,10 @@ jobs:
 
       - name: Install build tools
         run: |
+          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+            brew install age
+            age -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+          fi
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
@@ -293,26 +297,42 @@ jobs:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
+          set -eo pipefail
           mkdir -p artifacts
           cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+              mkdir -p encrypted
+              zstd -T0 -3 -c "$WORK_DIR/userdata/userdata-root.img" | age -R device/.github/unixnu-256/recipient.pub -o encrypted/unixnu-root.img.zst.age
+            else
+              zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            fi
           fi
 
           if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
             cp "$WORK_DIR/payload/payload.json" artifacts/
-            cp -R "$WORK_DIR/tree/build/verified-root-26C5035r" artifacts/policies 2>/dev/null || cp -R device/scripts/policies/macos-27.3-26C5035r artifacts/policies
-            (cd artifacts && shasum -a 256 boot-16gb.img data.dbr payload.img > SHA256SUMS)
+            cp -R "$WORK_DIR/tree/build/verified-root-26C5035r" artifacts/policies
+            python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          with Path('artifacts/SHA256SUMS').open('w') as sums:
+              for name in ('boot-16gb.img', 'data.dbr', 'payload.img'):
+                  with (Path('artifacts') / name).open('rb') as stream:
+                      print(hashlib.file_digest(stream, 'sha256').hexdigest(), name, sep='  ', file=sums)
+          PY
+            mkdir -p encrypted
+            COPYFILE_DISABLE=1 tar -C artifacts -cf - . | age -R device/.github/unixnu-256/recipient.pub -o encrypted/boot-and-policies.tar.age
           fi
 
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ inputs.fresh_unixnu_256 && 'unixnu-256-fresh' || 'sheng-macos-27' }}-${{ inputs.page_size }}
-          path: artifacts/
+          path: ${{ inputs.fresh_unixnu_256 && 'encrypted/' || 'artifacts/' }}
+          if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: ${{ inputs.fresh_unixnu_256 && 7 || 1 }}
 
       - uses: actions/upload-artifact@v4
         if: failure()
