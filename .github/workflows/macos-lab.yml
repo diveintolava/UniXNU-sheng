@@ -18,11 +18,15 @@ on:
         options: ["all", "8gb", "12gb", "16gb"]
         default: "all"
       fresh_unixnu_256:
-        description: "Fresh macOS seed for 16 GB sheng with a separate 256 GiB unixnu partition"
+        description: "Dedicated 16 GB sheng / 256 GiB unixnu (uncheck root_storage for an offline update)"
         type: boolean
         default: false
+      install_profile:
+        description: "Boot-only public metadata (base64 JSON with volume UUID and signed root headers only, never supply keys or credentials)"
+        type: string
+        default: ""
       root_storage:
-        description: Build the userdata root image
+        description: "Build root storage and new Data. Off with dedicated unixnu exports boot parts for local assembly."
         type: boolean
         default: true
       export_build_inputs:
@@ -58,7 +62,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      UNIXNU_LAB_PASSWORD: ${{ (!inputs.fresh_unixnu_256 || inputs.root_storage) && secrets.UNIXNU_LAB_PASSWORD || '' }}
     steps:
       - name: Resolve refs and build target
         id: refs
@@ -82,7 +86,7 @@ jobs:
           }
           if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
             [ "$PAGE_SIZE" = 16k ] && [ '${{ inputs.ram }}' = 16gb ] || { echo "Select 16k and 16gb"; exit 1; }
-            [ -n "$UNIXNU_LAB_PASSWORD" ] || { echo "Set UNIXNU_LAB_PASSWORD"; exit 1; }
+            [ '${{ inputs.root_storage }}' = false ] || [ -n "$UNIXNU_LAB_PASSWORD" ] || { echo "Set UNIXNU_LAB_PASSWORD"; exit 1; }
             INPUT_CORE_REF=2d8ccca90233ae45f4e100ca7e97bdf668e2db4a
           fi
           CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
@@ -137,6 +141,13 @@ jobs:
           git -C device/drivers/ShengUfs apply "$patches/ufs.patch"
           git -C UniXNU apply "$patches/report.patch"
           git -C device apply "$patches/board.patch"
+
+      - name: Bind installed Data UUID and root policies for a boot-only update
+        if: inputs.fresh_unixnu_256 && !inputs.root_storage
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 device/.github/unixnu-256/update.py prepare
 
       - name: Select Xcode
         run: |
@@ -292,7 +303,18 @@ jobs:
         run: |
           python3 device/.github/unixnu-256/verify.py
 
+      - name: Encrypt boot-only components for local assembly
+        if: inputs.fresh_unixnu_256 && !inputs.root_storage
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          set -eo pipefail
+          python3 device/.github/unixnu-256/update.py stage
+          mkdir -p encrypted
+          COPYFILE_DISABLE=1 tar -C parts -cf - . | zstd -T0 -3 | age -R device/.github/unixnu-256/recipient.pub -o encrypted/boot-parts.tar.zst.age
+
       - name: Stage device artifacts
+        if: ${{ !inputs.fresh_unixnu_256 || inputs.root_storage }}
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
@@ -328,14 +350,14 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ inputs.fresh_unixnu_256 && 'unixnu-256-fresh' || 'sheng-macos-27' }}-${{ inputs.page_size }}
+          name: ${{ inputs.fresh_unixnu_256 && (inputs.root_storage && 'unixnu-256-fresh' || 'unixnu-256-boot-parts') || 'sheng-macos-27' }}-${{ inputs.page_size }}
           path: ${{ inputs.fresh_unixnu_256 && 'encrypted/' || 'artifacts/' }}
           if-no-files-found: error
           compression-level: 0
           retention-days: ${{ inputs.fresh_unixnu_256 && 7 || 1 }}
 
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() && !inputs.fresh_unixnu_256
         with:
           name: build-logs-${{ inputs.page_size }}
           path: |
