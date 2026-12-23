@@ -17,8 +17,16 @@ on:
         type: choice
         options: ["all", "8gb", "12gb", "16gb"]
         default: "all"
+      fresh_unixnu_256:
+        description: "Dedicated 16 GB sheng / 256 GiB unixnu (uncheck root_storage for an offline update)"
+        type: boolean
+        default: false
+      install_profile:
+        description: "Boot-only public metadata (base64 JSON with volume UUID and signed root headers only, never supply keys or credentials)"
+        type: string
+        default: ""
       root_storage:
-        description: Build the userdata root image
+        description: "Build root storage and new Data. Off with dedicated unixnu exports boot parts for local assembly."
         type: boolean
         default: true
       export_build_inputs:
@@ -54,7 +62,7 @@ jobs:
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
-      UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
+      UNIXNU_LAB_PASSWORD: ${{ (!inputs.fresh_unixnu_256 || inputs.root_storage) && secrets.UNIXNU_LAB_PASSWORD || '' }}
     steps:
       - name: Resolve refs and build target
         id: refs
@@ -76,8 +84,16 @@ jobs:
               echo "main"
             fi
           }
+          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+            [ "$PAGE_SIZE" = 16k ] && [ '${{ inputs.ram }}' = 16gb ] || { echo "Select 16k and 16gb"; exit 1; }
+            [ '${{ inputs.root_storage }}' = false ] || [ -n "$UNIXNU_LAB_PASSWORD" ] || { echo "Set UNIXNU_LAB_PASSWORD"; exit 1; }
+            INPUT_CORE_REF=6a8a3639b16b2bae452034e3701b03d8d9a4b111
+          fi
           CORE_REF=$(resolve_ref "UniXNU/UniXNU" "$INPUT_CORE_REF")
           NATIVEMETAL_REF=$(resolve_ref "UniXNU/NativeMetal" "")
+          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+            NATIVEMETAL_REF=7b8620cbd28a257d87d67d1ce3298dd4ad7f8911
+          fi
           CFG_DIR=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k" || echo "sheng_macos")
           DEFCONFIG=$([ "$PAGE_SIZE" = "4k" ] && echo "sheng_macos_4k_defconfig" || echo "sheng_macos_defconfig")
           {
@@ -110,12 +126,28 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
-          ref: 5ab39e04dc2a06476681588376efde1631f2bb33
+          ref: ${{ inputs.fresh_unixnu_256 && 'f8cd5789f33614fabee0901fbb512b050efbaa58' || '5ab39e04dc2a06476681588376efde1631f2bb33' }}
           path: uefi-sheng
           submodules: false
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+
+      - name: Select the dedicated unixnu partition
+        if: inputs.fresh_unixnu_256
+        run: |
+          test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = d9cdb02ce0f9a601224612cbbc791dc71c101801
+          patches="$PWD/device/.github/unixnu-256"
+          git -C device/drivers/ShengUfs apply "$patches/ufs.patch"
+          git -C UniXNU apply "$patches/report.patch"
+          git -C device apply "$patches/board.patch"
+
+      - name: Bind installed Data UUID and root policies for a boot-only update
+        if: inputs.fresh_unixnu_256 && !inputs.root_storage
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          python3 device/.github/unixnu-256/update.py prepare
 
       - name: Select Xcode
         run: |
@@ -136,6 +168,7 @@ jobs:
           DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
 
       - name: Restore build inputs
+        if: ${{ !inputs.fresh_unixnu_256 }}
         id: build-cache
         uses: actions/cache/restore@v4
         with:
@@ -151,6 +184,10 @@ jobs:
 
       - name: Install build tools
         run: |
+          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+            brew install age
+            age -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+          fi
           brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
           LLVM_PREFIX=$(brew --prefix llvm)
           LLD_PREFIX=$(brew --prefix lld)
@@ -203,6 +240,7 @@ jobs:
           PYTHON
 
       - name: Restore kernel compile records
+        if: ${{ !inputs.fresh_unixnu_256 }}
         id: kernel-cache
         uses: actions/cache/restore@v4
         with:
@@ -257,28 +295,69 @@ jobs:
           subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
           PY
 
+      - name: Verify the unixnu installation
+        if: inputs.fresh_unixnu_256
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+          BUILD_ROOT: ${{ inputs.root_storage }}
+        run: |
+          python3 device/.github/unixnu-256/verify.py
+
+      - name: Encrypt boot-only components for local assembly
+        if: inputs.fresh_unixnu_256 && !inputs.root_storage
+        env:
+          WORK_DIR: ${{ steps.refs.outputs.work_dir }}
+        run: |
+          set -eo pipefail
+          python3 device/.github/unixnu-256/update.py stage
+          mkdir -p encrypted
+          COPYFILE_DISABLE=1 tar -C parts -cf - . | zstd -T0 -3 | age -R device/.github/unixnu-256/recipient.pub -o encrypted/boot-parts.tar.zst.age
+
       - name: Stage device artifacts
+        if: ${{ !inputs.fresh_unixnu_256 || inputs.root_storage }}
         env:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
+          set -eo pipefail
           mkdir -p artifacts
           cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
           [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
             cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+              mkdir -p encrypted
+              zstd -T0 -3 -c "$WORK_DIR/userdata/userdata-root.img" | age -R device/.github/unixnu-256/recipient.pub -o encrypted/unixnu-root.img.zst.age
+            else
+              zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            fi
+          fi
+
+          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+            cp "$WORK_DIR/payload/payload.json" artifacts/
+            cp -R "$WORK_DIR/tree/build/verified-root-26C5035r" artifacts/policies
+            python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          with Path('artifacts/SHA256SUMS').open('w') as sums:
+              for name in ('boot-16gb.img', 'data.dbr', 'payload.img'):
+                  with (Path('artifacts') / name).open('rb') as stream:
+                      print(hashlib.file_digest(stream, 'sha256').hexdigest(), name, sep='  ', file=sums)
+          PY
+            mkdir -p encrypted
+            COPYFILE_DISABLE=1 tar -C artifacts -cf - . | age -R device/.github/unixnu-256/recipient.pub -o encrypted/boot-and-policies.tar.age
           fi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
-          path: artifacts/
+          name: ${{ inputs.fresh_unixnu_256 && (inputs.root_storage && 'unixnu-256-fresh' || 'unixnu-256-boot-parts') || 'sheng-macos-27' }}-${{ inputs.page_size }}
+          path: ${{ inputs.fresh_unixnu_256 && 'encrypted/' || 'artifacts/' }}
+          if-no-files-found: error
           compression-level: 0
-          retention-days: 1
+          retention-days: ${{ inputs.fresh_unixnu_256 && 7 || 1 }}
 
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() && !inputs.fresh_unixnu_256
         with:
           name: build-logs-${{ inputs.page_size }}
           path: |
@@ -289,7 +368,7 @@ jobs:
           retention-days: 1
 
       - name: Save build inputs
-        if: always() && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
+        if: always() && !inputs.fresh_unixnu_256 && steps.build-images.outcome == 'success' && steps.build-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-nativemetal-v2-${{ inputs.page_size }}-${{ runner.os }}-${{ github.run_id }}
@@ -302,7 +381,7 @@ jobs:
             device/.cache/firmware
 
       - name: Save kernel compile records
-        if: always() && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
+        if: always() && !inputs.fresh_unixnu_256 && steps.build-images.outcome == 'success' && steps.kernel-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
