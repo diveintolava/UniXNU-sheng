@@ -1,0 +1,160 @@
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index eb796ee..e72731c 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -2834,6 +2834,13 @@ bool NativeUfs::start (IOService *provider)
+   PE_parse_boot_argn ("native-ufs-probe", &probe, sizeof (probe));
+   PE_parse_boot_argn ("native-ufs-root", &rootMode, sizeof (rootMode));
+   native_ufs_probe_requested = probe != 0;
++  // The root image's GPT partition: "userdata" (the single-system layout) unless the board keeps Android's
++  // userdata and names its own partition. Both spellings are accepted; sheng-root-partition wins.
++  static char rootPartition[37];
++  if (PE_parse_boot_argn ("sheng-root-partition", rootPartition, sizeof (rootPartition)) ||
++      PE_parse_boot_argn ("root-part", rootPartition, sizeof (rootPartition))) {
++    gRootPartitionName = rootPartition;
++  }
+   // Default: match for observability only, never touch the controller. Hardware work runs once,
+   // from the root-device personality; the ufshc nub match stays observation-only.
+   if ((!probe && !rootMode) || !OSDynamicCast (IOPlatformExpertDevice, provider)) {
+@@ -2858,7 +2865,7 @@ bool NativeUfs::start (IOService *provider)
+     adoptAndRead (probe);
+   }
+   if (probe == 10) {
+-    // Read-only check before anything is flashed: LUN 0 GPT -> "userdata" -> its first block.
++    // Read-only check before anything is flashed: LUN 0 GPT -> the root partition -> its first block.
+     const char *why = "";
+     if (!hostBringUp (&why)) {
+       panic ("NATIVE_UFS root check: bring-up failed: %s", why);
+@@ -2968,8 +2975,8 @@ bool NativeUfs::startRoot (IOService *provider)
+   native_ufs_root_step = 3;
+   if (layout->manifestStatus != 0) {
+     rootDiagnosticFailure ("root manifest rejected");
+-    IOLog ("NativeUfs: no valid root manifest in userdata (status %u, magic %08x %08x)\n",
+-           layout->manifestStatus, layout->magic0, layout->magic1);
++    IOLog ("NativeUfs: no valid root manifest in %s (status %u, magic %08x %08x)\n",
++           gRootPartitionName, layout->manifestStatus, layout->magic0, layout->magic1);
+     IOFree (layout, sizeof (RootLayout));
+     return false;
+   }
+diff --git a/RootLayout.h b/RootLayout.h
+index 82851d6..bb9dc71 100644
+--- a/RootLayout.h
++++ b/RootLayout.h
+@@ -26,6 +26,11 @@ struct RootLayout {
+ 
+ static uint8_t gScratch[kDataMax];
+ 
++// The GPT name of the partition that holds the root image. "userdata" is the single-system layout, where the
++// image was flashed over the whole partition. A board that keeps Android's userdata points this at its own
++// partition from the boot arguments (NativeUfs.cpp) before findRootLayout() runs.
++static const char *gRootPartitionName = "userdata";
++
+ static uint32_t le32 (const uint8_t *at)
+ {
+   return uint32_t (at[0]) | (uint32_t (at[1]) << 8) | (uint32_t (at[2]) << 16) | (uint32_t (at[3]) << 24);
+@@ -56,8 +61,9 @@ static bool rootEntryUsed (const uint8_t *entry)
+   return used != 0;
+ }
+ 
+-// Find the partition named "userdata" in LUN 0's primary GPT (4096-byte sectors), then read the
+-// manifest at its first block. Read-only. Returns false only if the GPT itself is unusable.
++// Find the root partition (gRootPartitionName, "userdata" by default) in LUN 0's primary GPT (4096-byte
++// sectors), then read the manifest at its first block. Read-only. Returns false only if the GPT itself is
++// unusable or the name is invalid.
+ static bool findRootLayout (RootLayout *layout, const char **why)
+ {
+   gRootDiagnostic.stage = "GPT header";
+@@ -105,7 +111,20 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     *why = "GPT entries CRC";
+     return false;
+   }
+-  static const char wanted[] = "userdata";
++  // GPT stores the name as 36 UTF-16LE units. The driver takes printable ASCII, so every high byte must be
++  // zero; a name that fills all 36 units has no terminator to check.
++  const size_t wantedLength = strlen (gRootPartitionName);
++  if (!wantedLength || wantedLength > 36) {
++    *why = "root partition name";
++    return false;
++  }
++  for (size_t c = 0; c < wantedLength; ++c) {
++    const unsigned char wanted = static_cast<unsigned char> (gRootPartitionName[c]);
++    if (wanted < 0x20 || wanted > 0x7e) {
++      *why = "root partition name";
++      return false;
++    }
++  }
+   bool found = false;
+   for (uint32_t index = 0; index < count; index++) {
+     const uint8_t *entry = gScratch + index * 128;
+@@ -123,15 +142,18 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+       }
+     }
+     bool match = true;
+-    for (unsigned c = 0; c < sizeof (wanted); c++) {
+-      if (entry[56 + 2 * c] != static_cast<uint8_t> (wanted[c]) || entry[57 + 2 * c] != 0) {
++    for (size_t c = 0; c < wantedLength; c++) {
++      if (entry[56 + 2 * c] != static_cast<uint8_t> (gRootPartitionName[c]) || entry[57 + 2 * c] != 0) {
+         match = false;
+         break;
+       }
+     }
++    if (match && wantedLength < 36 && (entry[56 + 2 * wantedLength] != 0 || entry[57 + 2 * wantedLength] != 0)) {
++      match = false;
++    }
+     if (match) {
+       if (found) {
+-        *why = "duplicate userdata partition";
++        *why = "duplicate root partition";
+         return false;
+       }
+       layout->userdataFirst = le64 (entry + 32);
+@@ -140,7 +162,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+     }
+   }
+   if (!found || layout->userdataLast < layout->userdataFirst) {
+-    *why = "no userdata partition";
++    *why = "no root partition";
+     return false;
+   }
+   gRootDiagnostic.first = layout->userdataFirst;
+@@ -148,7 +170,7 @@ static bool findRootLayout (RootLayout *layout, const char **why)
+   gRootDiagnostic.stage = "root manifest";
+   // First block of the partition: manifest if the root image was flashed, ext4 otherwise.
+   if (hostRead4k (0, layout->userdataFirst, 1, gScratch) != kIOReturnSuccess) {
+-    *why = "userdata first block read";
++    *why = "root partition first block read";
+     return false;
+   }
+   layout->magic0 = le32 (gScratch);
+diff --git a/tests/RootLayout.cpp b/tests/RootLayout.cpp
+index 37fc89d..1b1b1af 100644
+--- a/tests/RootLayout.cpp
++++ b/tests/RootLayout.cpp
+@@ -55,6 +55,27 @@ static void expect(const std::function<void()> &change,bool gpt,uint32_t status,
+ }
+ int main(int argc,char **argv) {
+   assert(rootCrc32(reinterpret_cast<const uint8_t *>("123456789"),9)==0xcbf43926);
++  // The GPT partition name is a runtime value: the default follows the fixture's "userdata", a dual-system
++  // board selects its own, and empty, over-long and non-printable names are refused.
++  {
++    RootLayout layout;const char *why=nullptr;
++    assert(!strcmp(gRootPartitionName,"userdata"));
++    gRootPartitionName="unixnu";fixture();
++    assert(!findRootLayout(&layout,&why));                       // the GPT still names the partition userdata
++    fixture();memset(entries+56,0,72);
++    for(unsigned i=0;i<6;++i)entries[56+2*i]="unixnu"[i];
++    checksums();
++    assert(findRootLayout(&layout,&why)&&layout.manifestStatus==0);
++    gRootPartitionName="";fixture();assert(!findRootLayout(&layout,&why));
++    gRootPartitionName="abcdefghijklmnopqrstuvwxyz0123456789";    // all 36 units, no terminator to check
++    fixture();memset(entries+56,0,72);
++    for(unsigned i=0;i<36;++i)entries[56+2*i]=uint8_t(gRootPartitionName[i]);
++    checksums();assert(findRootLayout(&layout,&why)&&layout.manifestStatus==0);
++    gRootPartitionName="abcdefghijklmnopqrstuvwxyz0123456789X";   // 37 characters
++    assert(!findRootLayout(&layout,&why));
++    gRootPartitionName="bad\n";assert(!findRootLayout(&layout,&why));
++    gRootPartitionName="userdata";
++  }
+   expect([]{},true,0);
+   expect([]{header[16]^=1;},false,0,false);
+   expect([]{entries[16]^=1;},false,0,false);
