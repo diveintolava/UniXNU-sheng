@@ -55,7 +55,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -184,28 +184,48 @@ jobs:
 
       - name: Install build tools
         run: |
+          set -euo pipefail
+          TOOLS_DIR="$(pwd)/prebuilt-tools"
+          mkdir -p "$TOOLS_DIR/bin"
+          # Fast prebuilt binaries for macos-26-intel (Homebrew dropped x86_64 Tahoe bottles for llvm/lld/cmake/etc.).
           if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
-            brew install age
-            age -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+            curl -fsSL https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz | tar -xz -C "$TOOLS_DIR"
+            mv "$TOOLS_DIR"/age/age "$TOOLS_DIR"/age/age-keygen "$TOOLS_DIR/bin/"
+            "$TOOLS_DIR/bin/age" -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
           fi
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz | tar -xz -C "$TOOLS_DIR/bin" ipsw
+          mkdir -p "$TOOLS_DIR/glslang"
+          curl -fsSL https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz | tar -xz -C "$TOOLS_DIR/glslang"
+          # Remove quarantine just in case and verify executables
+          chmod +x "$TOOLS_DIR/bin/"* "$TOOLS_DIR/glslang/bin/"*
+          # Install tiny Homebrew packages that still ship sonoma x86_64 bottles (no heavy deps)
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --force-bottle dtc bison unifdef
           BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+          # Build tiny mtools from source (~10s, zero heavy deps)
+          mkdir -p "$TOOLS_DIR/mtools-src"
+          curl -fsSL https://ftpmirror.gnu.org/mtools/mtools-4.0.50.tar.gz | tar -xz --strip-components=1 -C "$TOOLS_DIR/mtools-src"
+          (cd "$TOOLS_DIR/mtools-src" && ./configure --prefix="$TOOLS_DIR/mtools" --disable-doc && make -j4 && make install)
+          rm -rf "$TOOLS_DIR/mtools-src"
+          # Official LLVM 19.1.7 macOS-X64 prebuilt toolchain (kept OFF PATH so Xcode clang compiles XNU/macOS cleanly)
+          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+          mkdir -p "$TOOLS_DIR/llvm" "$TOOLCHAIN_DIR"
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz | tar -xJ --strip-components=1 -C "$TOOLS_DIR/llvm"
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+            ln -sf "$TOOLS_DIR/llvm/bin/$name" "$TOOLCHAIN_DIR/$name"
+          done
+          "$TOOLCHAIN_DIR/clang" --version
+          "$TOOLCHAIN_DIR/lld-link" --version
           {
+            echo "$TOOLS_DIR/bin"
+            echo "$TOOLS_DIR/glslang/bin"
+            echo "$TOOLS_DIR/mtools/bin"
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
           } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
+          df -h / "$PWD"
 
           RUST_CHANNEL="stable"
           if [ -f "NativeMetal/rust-toolchain.toml" ]; then
