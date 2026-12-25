@@ -37,6 +37,11 @@ on:
         description: Kernel cache to export
         type: string
         default: ""
+      runner:
+        description: GitHub-hosted macOS runner label
+        type: choice
+        options: ["macos-26", "macos-26-intel"]
+        default: "macos-26"
 
 permissions:
   contents: read
@@ -55,7 +60,7 @@ jobs:
 
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 360
     env:
       UNIXNU_IPSW_JOBS: 16
@@ -184,25 +189,65 @@ jobs:
 
       - name: Install build tools
         run: |
-          if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
-            brew install age
-            age -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+          set -euo pipefail
+          if [ "${{ runner.arch }}" = "X64" ]; then
+            TOOLS_DIR="$(pwd)/prebuilt-tools"
+            mkdir -p "$TOOLS_DIR/bin"
+            # Prebuilt binaries for macos-26-intel (Homebrew dropped x86_64 Tahoe bottles for llvm/lld/cmake/etc.).
+            if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+              curl -fsSL --retry 5 --retry-delay 5 https://github.com/FiloSottile/age/releases/download/v1.4.0/age-v1.4.0-darwin-amd64.tar.gz | tar -xz -C "$TOOLS_DIR"
+              mv "$TOOLS_DIR"/age/age "$TOOLS_DIR"/age/age-keygen "$TOOLS_DIR/bin/"
+              "$TOOLS_DIR/bin/age" -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+            fi
+            curl -fsSL --retry 5 --retry-delay 5 https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz | tar -xz -C "$TOOLS_DIR/bin" ipsw
+            mkdir -p "$TOOLS_DIR/glslang"
+            curl -fsSL --retry 5 --retry-delay 5 https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz | tar -xz -C "$TOOLS_DIR/glslang"
+            chmod +x "$TOOLS_DIR/bin/"* "$TOOLS_DIR/glslang/bin/"*
+            HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install --force-bottle dtc bison unifdef
+            BISON_PREFIX=$(brew --prefix bison)
+            mkdir -p "$TOOLS_DIR/mtools-src"
+            curl -fsSL --retry 5 --retry-delay 5 https://ftpmirror.gnu.org/mtools/mtools-4.0.50.tar.gz | tar -xz --strip-components=1 -C "$TOOLS_DIR/mtools-src"
+            (cd "$TOOLS_DIR/mtools-src" && ./configure --prefix="$TOOLS_DIR/mtools" --disable-doc && make -j4 && make install)
+            rm -rf "$TOOLS_DIR/mtools-src"
+            TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+            mkdir -p "$TOOLS_DIR/llvm" "$TOOLCHAIN_DIR"
+            curl -fsSL --retry 5 --retry-delay 5 https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz | tar -xJ --strip-components=1 -C "$TOOLS_DIR/llvm"
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
+              ln -sf "$TOOLS_DIR/llvm/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            for name in llvm-objcopy llvm-nm llvm-lib llvm-rc lld-link; do
+              ln -sf "$TOOLS_DIR/llvm/bin/$name" "$TOOLS_DIR/bin/$name"
+            done
+            "$TOOLCHAIN_DIR/clang" --version
+            "$TOOLCHAIN_DIR/lld-link" --version
+            {
+              echo "$TOOLS_DIR/bin"
+              echo "$TOOLS_DIR/glslang/bin"
+              echo "$TOOLS_DIR/mtools/bin"
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+          else
+            if [ '${{ inputs.fresh_unixnu_256 }}' = true ]; then
+              brew install age
+              age -R device/.github/unixnu-256/recipient.pub </dev/null >/dev/null
+            fi
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
+            LLVM_PREFIX=$(brew --prefix llvm)
+            LLD_PREFIX=$(brew --prefix lld)
+            BISON_PREFIX=$(brew --prefix bison)
+            # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+            {
+              echo "$HOME/.cargo/bin"
+              echo "$BISON_PREFIX/bin"
+            } >> "$GITHUB_PATH"
+            TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
+            mkdir -p "$TOOLCHAIN_DIR"
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
+            done
+            ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           fi
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
-          BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
-          {
-            echo "$HOME/.cargo/bin"
-            echo "$BISON_PREFIX/bin"
-          } >> "$GITHUB_PATH"
-          TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
-          mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
-            ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
-          done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
@@ -260,6 +305,31 @@ jobs:
         run: |
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
+          # Pre-fetch the pinned supplicant archive with retries to tolerate transient w1.fi TLS timeouts.
+          python3 - <<'PY'
+          import hashlib, json, pathlib, subprocess, time
+          deps = pathlib.Path('../device/drivers/Ath12kWifi/deps')
+          lock = json.loads(pathlib.Path('../device/drivers/Ath12kWifi/tools/source-lock.json').read_text())
+          src = lock['supplicant']
+          deps.mkdir(parents=True, exist_ok=True)
+          dest = deps / src['archive']
+          if not (dest.is_file() and hashlib.sha256(dest.read_bytes()).hexdigest() == src['sha256']):
+              part = dest.with_suffix(dest.suffix + '.part')
+              for attempt in range(1, 9):
+                  part.unlink(missing_ok=True)
+                  res = subprocess.run([
+                      'curl', '-fSL', '--connect-timeout', '20', '--max-time', '180',
+                      '-o', str(part), src['url'],
+                  ])
+                  if res.returncode == 0 and hashlib.sha256(part.read_bytes()).hexdigest() == src['sha256']:
+                      part.replace(dest)
+                      break
+                  print(f'supplicant fetch attempt {attempt} failed, retrying...', flush=True)
+                  time.sleep(min(attempt * 5, 30))
+              else:
+                  part.unlink(missing_ok=True)
+                  raise SystemExit('Failed to download verified supplicant archive')
+          PY
           if [ '${{ inputs.root_storage }}' = true ]; then
             python3 ../device/scripts/prepare-macos-install.py
           else
